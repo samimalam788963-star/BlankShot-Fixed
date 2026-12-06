@@ -1,0 +1,409 @@
+#!/usr/bin/env bash
+set -e
+
+mkdir -p .github/workflows
+mkdir -p app/src/main/java/com/example/footballwatcher
+mkdir -p app/src/main/res/xml
+mkdir -p app/src/main/res/values
+
+cat << 'EOF' > settings.gradle.kts
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+rootProject.name = "FootballWatch"
+include(":app")
+EOF
+
+cat << 'EOF' > build.gradle.kts
+plugins {
+    id("com.android.application") version "8.5.2" apply false
+    id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+}
+EOF
+
+cat << 'EOF' > app/build.gradle.kts
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.example.footballwatcher"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.example.footballwatcher"
+        minSdk = 24
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+}
+EOF
+
+cat << 'EOF' > app/proguard-rules.pro
+# Add project specific ProGuard rules here.
+EOF
+
+cat << 'EOF' > app/src/main/res/values/strings.xml
+<resources>
+    <string name="app_name">FootballWatch</string>
+</resources>
+EOF
+
+cat << 'EOF' > app/src/main/res/xml/accessibility_service_config.xml
+<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="true"
+    android:notificationTimeout="300" />
+EOF
+
+cat << 'EOF' > app/src/main/AndroidManifest.xml
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+    <application
+        android:allowBackup="true"
+        android:label="@string/app_name"
+        android:theme="@style/Theme.AppCompat.Light.NoActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".FootballWatchService"
+            android:exported="false"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
+        </service>
+
+    </application>
+</manifest>
+EOF
+
+cat << 'EOF' > app/src/main/java/com/example/footballwatcher/FootballWatchService.kt
+package com.example.footballwatcher
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.Context
+import android.graphics.Color
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.os.Handler
+import android.os.Looper
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+
+class FootballWatchService : AccessibilityService() {
+
+    private lateinit var windowManager: WindowManager
+    private var panelView: View? = null
+    private lateinit var statusText: TextView
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var isWatching = false
+
+    private var tapX = 540f
+    private var tapY = 1800f
+
+    private val targetKeywords = listOf("football", "soccer")
+
+    private val checkRunnable = object : Runnable {
+        override fun run() {
+            if (!isWatching) return
+
+            val footballVisible = isFootballPresent(rootInActiveWindow)
+            if (!footballVisible) {
+                performTap(tapX, tapY)
+                statusText.text = "Not found -> Tapped ($tapX, $tapY)"
+            } else {
+                statusText.text = "Football visible (Waiting)"
+            }
+
+            handler.postDelayed(this, 1500L)
+        }
+    }
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        showFloatingPanel()
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+    override fun onInterrupt() {
+        isWatching = false
+        handler.removeCallbacks(checkRunnable)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        isWatching = false
+        handler.removeCallbacks(checkRunnable)
+        panelView?.let { windowManager.removeView(it) }
+    }
+
+    private fun showFloatingPanel() {
+        if (panelView != null) return
+
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#CC121212"))
+            setPadding(24, 20, 24, 20)
+        }
+
+        statusText = TextView(this).apply {
+            text = "Status: Stopped"
+            setTextColor(Color.WHITE)
+            textSize = 12f
+        }
+
+        val toggleBtn = Button(this).apply {
+            text = "Start"
+            setOnClickListener {
+                isWatching = !isWatching
+                if (isWatching) {
+                    text = "Stop"
+                    handler.post(checkRunnable)
+                } else {
+                    text = "Start"
+                    statusText.text = "Status: Stopped"
+                    handler.removeCallbacks(checkRunnable)
+                }
+            }
+        }
+
+        val testTapBtn = Button(this).apply {
+            text = "Test Tap"
+            setOnClickListener {
+                performTap(tapX, tapY)
+            }
+        }
+
+        layout.addView(statusText)
+        layout.addView(toggleBtn)
+        layout.addView(testTapBtn)
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = 40
+            y = 250
+        }
+
+        var initialX = 0
+        var initialY = 0
+        var touchX = 0f
+        var touchY = 0f
+
+        layout.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    initialX = params.x
+                    initialY = params.y
+                    touchX = event.rawX
+                    touchY = event.rawY
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    params.x = initialX + (event.rawX - touchX).toInt()
+                    params.y = initialY + (event.rawY - touchY).toInt()
+                    windowManager.updateViewLayout(layout, params)
+                    true
+                }
+                else -> false
+            }
+        }
+
+        panelView = layout
+        windowManager.addView(layout, params)
+    }
+
+    private fun isFootballPresent(node: AccessibilityNodeInfo?): Boolean {
+        if (node == null) return false
+
+        val desc = node.contentDescription?.toString()?.lowercase().orEmpty()
+        val text = node.text?.toString()?.lowercase().orEmpty()
+
+        if (targetKeywords.any { desc.contains(it) || text.contains(it) }) {
+            return true
+        }
+
+        for (i in 0 until node.childCount) {
+            if (isFootballPresent(node.getChild(i))) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun performTap(x: Float, y: Float) {
+        val path = Path().apply {
+            moveTo(x, y)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 60L))
+            .build()
+        dispatchGesture(gesture, null, null)
+    }
+}
+EOF
+
+cat << 'EOF' > app/src/main/java/com/example/footballwatcher/MainActivity.kt
+package com.example.footballwatcher
+
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.provider.Settings
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.appcompat.app.AppCompatActivity
+
+class MainActivity : AppCompatActivity() {
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 80, 40, 40)
+        }
+
+        val info = TextView(this).apply {
+            text = "1. Overlay Permission on karein\n2. Accessibility mein FootballWatch on karein"
+            textSize = 16f
+        }
+
+        val overlayBtn = Button(this).apply {
+            text = "Grant Overlay Permission"
+            setOnClickListener {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+                startActivity(intent)
+            }
+        }
+
+        val accBtn = Button(this).apply {
+            text = "Open Accessibility Settings"
+            setOnClickListener {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+        }
+
+        root.addView(info)
+        root.addView(overlayBtn)
+        root.addView(accBtn)
+        setContentView(root)
+    }
+}
+EOF
+
+cat << 'EOF' > .github/workflows/build.yml
+name: Setup Project and Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run setup script
+        run: chmod +x setup_all.sh && ./setup_all.sh
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Create Gradle Wrapper & Build Debug APK
+        run: |
+          gradle wrapper --gradle-version 8.7
+          ./gradlew assembleDebug
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FootballWatch-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+EOF
+
+echo "All files created successfully!"
